@@ -1,0 +1,58 @@
+name: Raspberry Pi ARMv6 build experiment
+on:
+  push:
+    branches: [armv6-pi-zero]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  raspberry-pi-os:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mount Raspberry Pi OS Lite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support
+          sudo update-binfmts --enable qemu-arm
+          curl --fail --location --retry 3 https://downloads.raspberrypi.com/raspios_lite_armhf/images/raspios_lite_armhf-2026-12-05/2026-12-05-raspios-trixie-armhf-lite.img.xz -o /tmp/pi.img.xz
+          xz -d /tmp/pi.img.xz
+          truncate -s +6G /tmp/pi.img
+          loop=$(sudo losetup --find --show --partscan /tmp/pi.img)
+          sudo growpart "$loop" 2
+          sudo e2fsck -pf "${loop}p2" || test "$?" -eq 1
+          sudo resize2fs "${loop}p2"
+          sudo mkdir -p /mnt/pi
+          sudo mount "${loop}p2" /mnt/pi
+          sudo cp -L /etc/resolv.conf /mnt/pi/etc/resolv.conf
+          sudo mount --bind /dev /mnt/pi/dev
+          sudo mount -t proc proc /mnt/pi/proc
+          sudo mkdir -p /mnt/pi/work/viewpie
+          sudo tar --exclude=.git -cf - . | sudo tar -xf - -C /mnt/pi/work/viewpie
+      - name: Build native ARMv6 package
+        run: |
+          sudo chroot /mnt/pi /bin/bash -euxo pipefail <<'BUILD'
+          export HOME=/root DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential dpkg-dev debhelper pkg-config clang libclang-dev libavcodec-dev libavformat-dev libavutil-dev curl ca-certificates
+          curl --fail --location --retry 3 https://static.rust-lang.org/rustup/dist/arm-unknown-linux-gnueabihf/rustup-init -o /tmp/rustup-init
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --profile minimal --default-host arm-unknown-linux-gnueabihf
+          export PATH="/root/.cargo/bin:$PATH"
+          cd /work/viewpie
+          dpkg-buildpackage -us -uc -b
+          readelf -A debian/viewpie/usr/bin/viewpie
+          BUILD
+      - name: Smoke test on ARM1176
+        run: |
+          sudo chroot /mnt/pi /usr/bin/env QEMU_CPU=arm1176 /work/viewpie/debian/viewpie/usr/bin/viewpie --check-libav
+          mkdir dist
+          sudo cp /mnt/pi/work/viewpie_*_armhf.deb dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viewpie-raspberry-pi-os-armv6
+          path: dist/*.deb
+          if-no-files-found: error
